@@ -1,0 +1,10 @@
+{
+  "pathAccess": {
+    "allowedPaths": [
+      "/usr/local/lib/node_modules/",
+      "/dev/",
+      "/tmp/",
+      "~/.npm-global/lib/node_modules/"
+    ]
+  }
+}

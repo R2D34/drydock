@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+port_bind=0
+use_docker=0
+theme_name="${PI_DOCKER_THEME:-}"
+theme_file="${PI_DOCKER_THEME_FILE:-}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port-bind)
+      port_bind=1
+      shift
+      ;;
+    --docker)
+      use_docker=1
+      shift
+      ;;
+    --theme)
+      if [[ $# -lt 2 ]]; then echo "pi-docker: --theme requires a name" >&2; exit 1; fi
+      theme_name="$2"
+      shift 2
+      ;;
+    --theme-file)
+      if [[ $# -lt 2 ]]; then echo "pi-docker: --theme-file requires a file" >&2; exit 1; fi
+      theme_file="$2"
+      shift 2
+      ;;
+    --help|-h)
+      echo "usage: pi-docker [--port-bind] [--docker] [--theme NAME] [--theme-file FILE] <project-folder> [pi args | codex args | claude args | install/list/update/config | bash | zellij args...]" >&2
+      echo "       no args after <project-folder> starts zellij; run 'pi' inside a pane" >&2
+      echo "       --port-bind enables fixed localhost port mappings for OAuth/web UIs" >&2
+      echo "       --docker enables a dedicated pi-agent Colima VM with virtiofs mounts" >&2
+      echo "                for the workstation (project must be under \$PI_WORKSTATION," >&2
+      echo "                default \$HOME/pi-workstation) and the shared pi-home" >&2
+      echo "                (\$HOME/.local/state/pi-docker/home), so compilation caches" >&2
+      echo "                and pi-agent settings persist across VM restarts." >&2
+      echo "                pi-agent:latest is auto-imported from another local docker" >&2
+      echo "                context (e.g. docker-desktop) if not present in the VM." >&2
+      echo "                docker compose inside pi-agent uses this same VM daemon;" >&2
+      echo "                bind mounts should stay under those mounted paths." >&2
+      echo "       --theme selects a built-in or previously installed theme" >&2
+      echo "       --theme-file installs a JSON theme into the shared pi home and selects it" >&2
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  echo "usage: pi-docker [--port-bind] [--docker] [--theme NAME] [--theme-file FILE] <project-folder> [pi args | codex args | claude args | install/list/update/config | bash | zellij args...]" >&2
+  echo "       no args after <project-folder> starts zellij; run 'pi' inside a pane" >&2
+  echo "       --port-bind enables fixed localhost port mappings for OAuth/web UIs" >&2
+  echo "       --docker enables a dedicated pi-agent Colima VM with virtiofs mounts" >&2
+  echo "                for the workstation (project must be under \$PI_WORKSTATION," >&2
+  echo "                default \$HOME/pi-workstation) and the shared pi-home" >&2
+  echo "                (\$HOME/.local/state/pi-docker/home), so compilation caches" >&2
+  echo "                and pi-agent settings persist across VM restarts." >&2
+  echo "                pi-agent:latest is auto-imported from another local docker" >&2
+  echo "                context (e.g. docker-desktop) if not present in the VM." >&2
+  echo "                docker compose inside pi-agent uses this same VM daemon;" >&2
+  echo "                bind mounts should stay under those mounted paths." >&2
+  echo "       --theme selects a built-in or previously installed theme" >&2
+  echo "       --theme-file installs a JSON theme into the shared pi home and selects it" >&2
+  exit 1
+fi
+
+# Resolve to absolute, real path (follows symlinks). Works with relative input.
+project="$(cd -P "$1" && pwd)"; shift
+
+workstation="${PI_WORKSTATION:-$HOME/pi-workstation}"
+if [[ "$use_docker" == "1" ]]; then
+  if [[ ! -d "$workstation" ]]; then
+    echo "pi-docker: --docker requires PI_WORKSTATION dir to exist: $workstation" >&2
+    exit 1
+  fi
+  workstation="$(cd -P "$workstation" && pwd)"
+  case "$project/" in
+    "$workstation"/*) ;;
+    *)
+      echo "pi-docker: --docker requires project to be inside \$PI_WORKSTATION ($workstation)" >&2
+      echo "  project: $project" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+if [[ -n "$theme_file" ]]; then
+  theme_file="$(cd -P "$(dirname "$theme_file")" && pwd)/$(basename "$theme_file")"
+  if [[ ! -f "$theme_file" ]]; then
+    echo "pi-docker: theme file not found: $theme_file" >&2
+    exit 1
+  fi
+fi
+
+shared_home="${HOME}/.local/state/pi-docker/home"
+mkdir -p "$shared_home"
+
+# Debian's zsh shows zsh-newuser-install when HOME has no zsh startup files.
+# pi-docker uses a bind-mounted HOME, so seed a minimal .zshrc to suppress that
+# first-run wizard. The actual shared prompt/config lives in /etc/zsh/zshrc.
+if [[ ! -e "$shared_home/.zshrc" ]]; then
+  printf '%s\n' '# Created by pi-docker; shared zsh defaults are loaded from /etc/zsh/zshrc.' > "$shared_home/.zshrc"
+fi
+
+port_args=()
+if [[ "$port_bind" == "1" ]]; then
+  port_args=(
+    -p 127.0.0.1:53692:53692
+    -p 127.0.0.1:1455:1455
+    -p 127.0.0.1:51121:51121
+    -p 127.0.0.1:8085:8085
+  )
+fi
+
+theme_mount_args=()
+container_theme_file=""
+if [[ -n "$theme_file" ]]; then
+  container_theme_file=/tmp/pi-docker-theme.json
+  theme_mount_args=(-v "$theme_file":"$container_theme_file":ro)
+fi
+
+docker_args=()
+if [[ "$use_docker" == "1" ]]; then
+  if ! command -v colima >/dev/null 2>&1; then
+    echo "pi-docker: --docker requires colima (brew install colima)" >&2
+    exit 1
+  fi
+
+  state_dir="$HOME/.local/state/pi-docker"
+  mkdir -p "$state_dir"
+  # Records which workstation and shared-home paths the pi-agent profile was
+  # created for. Both must be virtiofs-mounted into the VM so that bind mounts
+  # against them (the project under $workstation, and /pi-home from
+  # $shared_home) resolve to host paths instead of silently becoming VM-local
+  # directories. A later run with different paths fails loudly instead of
+  # working against the wrong host mounts.
+  marker="$state_dir/pi-agent-workstation"
+  # Caches the docker.sock gid inside the VM so we don't pay 3-5s on every
+  # invocation querying it via `colima ssh`. Cleared whenever the profile is
+  # (re)created.
+  gid_cache="$state_dir/pi-agent-socket-gid"
+
+  # `colima status -p pi-agent` returns "is not running" for both stopped and
+  # non-existent profiles, which is ambiguous. Use `colima list` (which only
+  # lists profiles that actually exist) to determine existence first, then
+  # rely on `status` only to differentiate running vs stopped.
+  if colima list 2>/dev/null | awk 'NR>1 && $1 == "pi-agent" {found=1} END {exit !found}'; then
+    status_output="$(colima status -p pi-agent 2>&1 || true)"
+    if [[ "$status_output" == *"is running"* ]]; then
+      profile_state=running
+    else
+      profile_state=stopped
+    fi
+  else
+    profile_state=missing
+  fi
+
+  if [[ "$profile_state" != "missing" ]]; then
+    if [[ ! -f "$marker" ]]; then
+      echo "pi-docker: pi-agent profile exists but pi-docker has no mount marker for it" >&2
+      echo "  the profile was created outside this wrapper (or before the dual-mount" >&2
+      echo "  setup), so we can't trust its virtiofs mount layout." >&2
+      echo "  recreate with: colima delete -p pi-agent" >&2
+      exit 1
+    fi
+    recorded_workstation="$(sed -n '1p' "$marker")"
+    recorded_shared_home="$(sed -n '2p' "$marker")"
+    if [[ "$recorded_workstation" != "$workstation" || "$recorded_shared_home" != "$shared_home" ]]; then
+      echo "pi-docker: pi-agent profile mounts have drifted" >&2
+      echo "  recorded workstation: $recorded_workstation" >&2
+      echo "  current workstation:  $workstation" >&2
+      echo "  recorded shared_home: $recorded_shared_home" >&2
+      echo "  current shared_home:  $shared_home" >&2
+      echo "  recreate with: colima delete -p pi-agent" >&2
+      exit 1
+    fi
+  fi
+
+  case "$profile_state" in
+    missing)
+      colima start -p pi-agent \
+        --vm-type=vz \
+        --mount-type=virtiofs \
+        --cpu "${PI_COLIMA_CPU:-4}" \
+        --memory "${PI_COLIMA_MEM:-8}" \
+        --mount "$workstation:w" \
+        --mount "$shared_home:w"
+      printf '%s\n%s\n' "$workstation" "$shared_home" > "$marker"
+      rm -f "$gid_cache"
+      ;;
+    stopped)
+      colima start -p pi-agent
+      ;;
+  esac
+
+  socket_host="$HOME/.colima/pi-agent/docker.sock"
+  if [[ ! -S "$socket_host" ]]; then
+    echo "pi-docker: expected Colima socket at $socket_host" >&2
+    exit 1
+  fi
+
+  socket_gid=""
+  if [[ -f "$gid_cache" ]]; then
+    socket_gid="$(cat "$gid_cache" 2>/dev/null || true)"
+  fi
+  if [[ -z "$socket_gid" ]]; then
+    socket_gid="$(colima ssh -p pi-agent -- stat -c %g /var/run/docker.sock 2>/dev/null || true)"
+    if [[ -z "$socket_gid" ]]; then
+      echo "pi-docker: could not determine docker socket gid in pi-agent VM" >&2
+      exit 1
+    fi
+    printf '%s\n' "$socket_gid" > "$gid_cache"
+  fi
+
+  # Outer docker run targets the pi-agent daemon, so the pi-agent container
+  # itself lives in the same VM as Docker/Compose siblings it will spawn. Keep
+  # Compose bind mounts under $workstation or $shared_home so the Colima VM can
+  # resolve the same host paths the agent sees.
+  export DOCKER_HOST="unix://$socket_host"
+
+  # Ensure pi-agent:latest is in the pi-agent VM's daemon. If another local
+  # docker context (typically docker-desktop) already has the image, copy it
+  # in via save|load so a fresh VM doesn't force a full rebuild.
+  if ! docker image inspect pi-agent:latest >/dev/null 2>&1; then
+    image_source=""
+    while IFS= read -r endpoint; do
+      [[ -z "$endpoint" ]] && continue
+      [[ "$endpoint" == "$DOCKER_HOST" ]] && continue
+      if DOCKER_HOST="$endpoint" docker image inspect pi-agent:latest >/dev/null 2>&1; then
+        image_source="$endpoint"
+        break
+      fi
+    done < <(docker context ls --format '{{.DockerEndpoint}}' 2>/dev/null || true)
+
+    if [[ -z "$image_source" ]]; then
+      echo "pi-docker: pi-agent:latest is not in the pi-agent VM and was not found in any other local docker context" >&2
+      echo "  build it with: docker build -t pi-agent:latest <dir-with-Dockerfile>" >&2
+      exit 1
+    fi
+
+    # Catch arch mismatches (e.g. x86_64 docker-desktop image vs arm64
+    # pi-agent VM on Apple Silicon) before paying the multi-GB save|load cost.
+    # docker info reports kernel arch (aarch64/x86_64); image inspect reports
+    # OCI arch (arm64/amd64). Normalize before comparing.
+    src_arch="$(DOCKER_HOST="$image_source" docker image inspect pi-agent:latest --format '{{.Architecture}}' 2>/dev/null || true)"
+    vm_arch="$(docker info --format '{{.Architecture}}' 2>/dev/null || true)"
+    case "$vm_arch" in
+      aarch64) vm_arch=arm64 ;;
+      x86_64)  vm_arch=amd64 ;;
+    esac
+    if [[ -n "$src_arch" && -n "$vm_arch" && "$src_arch" != "$vm_arch" ]]; then
+      echo "pi-docker: pi-agent:latest in $image_source is $src_arch, but the pi-agent VM is $vm_arch" >&2
+      echo "  rebuild for the VM's architecture, e.g.:" >&2
+      echo "    docker buildx build --platform linux/$vm_arch -t pi-agent:latest <dir-with-Dockerfile>" >&2
+      exit 1
+    fi
+
+    echo "pi-docker: copying pi-agent:latest from $image_source into the pi-agent VM (multi-GB image, may take a minute)..." >&2
+    DOCKER_HOST="$image_source" docker save pi-agent:latest | docker load >/dev/null
+  fi
+
+  docker_args=(
+    -v /var/run/docker.sock:/var/run/docker.sock
+    -e DOCKER_HOST=unix:///var/run/docker.sock
+    --group-add "$socket_gid"
+  )
+fi
+
+exec docker run --rm -it --init \
+  --user "$(id -u):$(id -g)" \
+  --security-opt no-new-privileges \
+  --cap-drop=ALL \
+  --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=FOWNER \
+  --cap-add=SETUID --cap-add=SETGID \
+  --pids-limit 4096 \
+  --memory "${PI_DOCKER_MEMORY:-8g}" --memory-swap "${PI_DOCKER_MEMORY:-8g}" \
+  -e HOME=/pi-home \
+  -e USER="${USER:-pi}" \
+  -e LOGNAME="${LOGNAME:-${USER:-pi}}" \
+  -e SHELL=/usr/bin/zsh \
+  -e PATH=/usr/local/bin:/usr/local/sbin:/pi-home/.npm-global/bin:/pi-home/go/bin:/usr/local/go/bin:/pi-home/.cargo/bin:/usr/local/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -e TERM="${PI_DOCKER_TERM:-xterm-256color}" \
+  -e COLORTERM="${COLORTERM:-truecolor}" \
+  -e ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}" \
+  -e PI_OAUTH_CALLBACK_HOST=0.0.0.0 \
+  -e PI_DOCKER_THEME="$theme_name" \
+  -e PI_DOCKER_THEME_FILE="$container_theme_file" \
+  ${port_args[@]+"${port_args[@]}"} \
+  ${theme_mount_args[@]+"${theme_mount_args[@]}"} \
+  ${docker_args[@]+"${docker_args[@]}"} \
+  -v "$shared_home":/pi-home \
+  -v "$project":"$project" \
+  -w "$project" \
+  pi-agent:latest "$@"

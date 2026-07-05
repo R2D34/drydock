@@ -1,0 +1,8 @@
+# Local Claude Code state (permissions granted on this machine)
+.claude/settings.local.json
+
+# Local mirror of ~/.config/nvim created by scripts/sync-nvim-config.sh —
+# personal editor config, not part of the shared tooling
+nvim/
+
+.DS_Store
